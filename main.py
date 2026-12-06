@@ -39,11 +39,52 @@ def run_flask():
   port = int(os.environ.get("PORT", 8080))
   app.run(host='0.0.0.0', port=port)
 
+@app.route('/health')
+def health():
+    return "OK", 200
+
+def _self_url():
+    """Public URL of this service. Render sets RENDER_EXTERNAL_URL itself; SELF_URL can override it."""
+    url = (os.environ.get('SELF_URL') or os.environ.get('RENDER_EXTERNAL_URL') or '').strip().rstrip('/')
+    if url: return url
+    return f"http://127.0.0.1:{int(os.environ.get('PORT', 8080))}"
+
+def self_ping_loop():
+    """Pings our own /health every ~4-5 min so Render does not put the service to sleep.
+    If a ping fails it retries every 30 s, tells the owner after 5 failures in a row, and goes back to the normal gap once it works again."""
+    import random
+    time.sleep(30)
+    fails, alerted = 0, False
+    url = _self_url() + '/health'
+    if '127.0.0.1' in url:
+        print("WARNING: RENDER_EXTERNAL_URL / SELF_URL not set - self-ping only hits localhost (does not keep Render awake).")
+    while True:
+        try:
+            r = requests.get(url, timeout=20)
+            if r.status_code < 500:
+                if fails >= 5 and alerted:
+                    try: bot.send_message(OWNER_ID, "✅ Self-ping is working again.")
+                    except Exception: pass
+                fails, alerted = 0, False
+                time.sleep(random.randint(240, 300))      # 4-5 minutes
+                continue
+            raise RuntimeError(f"HTTP {r.status_code}")
+        except Exception as e:
+            fails += 1
+            try: logger.warning(f"Self-ping failed ({fails}): {e}")
+            except Exception: print(f"Self-ping failed ({fails}): {e}")
+            if fails >= 5 and not alerted:
+                alerted = True
+                try: bot.send_message(OWNER_ID, f"⚠️ Self-ping failing {fails} times in a row: {e}")
+                except Exception: pass
+            time.sleep(30)
+
 def keep_alive():
     t = Thread(target=run_flask)
     t.daemon = True # Allows program to exit even if this thread is running
     t.start()
-    print("Flask Keep-Alive server started.")
+    Thread(target=self_ping_loop, daemon=True).start()
+    print("Flask Keep-Alive server + self-ping started.")
 # --- End Flask Keep Alive ---
 
 # --- Configuration ---
@@ -1543,64 +1584,46 @@ def resource_monitor():
             logger.error(f"resource_monitor error: {e}", exc_info=True)
 
 
-# ---------------------------------------------------------------- backup & restore
-BACKUP_PART_LIMIT = 15 * 1024 * 1024   # keep every part under 20 MB so the bot can download it again for restore
-BACKUP_SKIP_DIRS = {'node_modules', '__pycache__', '.git', 'venv', '.venv'}
-BACKUP_SKIP_FILES = {'.requirements.md5'}
-MERGE_TABLES = ['subscriptions', 'user_files', 'active_users', 'autostart', 'admins', 'plans', 'orders',
-                'settings', 'banned', 'expired_stopped']
+# ---------------------------------------------------------------- backup & restore (JSON, database only)
+# Only data is saved: users, premium subscriptions, plans, orders, settings, bans, admins.
+# Users' uploaded scripts/files are NOT part of the backup.
+BACKUP_FORMAT = 'file-host-v2-json'
+BACKUP_TABLES = ['subscriptions', 'active_users', 'admins', 'plans', 'orders', 'settings', 'banned']
 restore_armed_until = 0.0
 
-def _iter_user_files(folder):
-    for root, dirs, files in os.walk(folder):
-        dirs[:] = [d for d in dirs if d not in BACKUP_SKIP_DIRS]
-        for f in files:
-            if f in BACKUP_SKIP_FILES or f.endswith('.log'): continue
-            ap = os.path.join(root, f)
-            yield ap, os.path.relpath(ap, folder).replace(os.sep, '/')
-
-def create_backup_parts():
+def create_backup_file():
     ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-    tmp = tempfile.mkdtemp(prefix='backup_')
-    db_copy = os.path.join(tmp, 'bot_data.db')
+    data = {'format': BACKUP_FORMAT, 'created': datetime.now().isoformat(), 'tables': {}}
     with DB_LOCK:
-        src = sqlite3.connect(DATABASE_PATH, check_same_thread=False); dst = sqlite3.connect(db_copy)
-        try: src.backup(dst)
-        finally: dst.close(); src.close()
-    parts, state = [], {'n': 0, 'zf': None, 'path': None}
-    def open_part():
-        state['n'] += 1
-        state['path'] = os.path.join(tmp, f"backup_{ts}_part{state['n']}.zip")
-        state['zf'] = zipfile.ZipFile(state['path'], 'w', zipfile.ZIP_DEFLATED)
-        parts.append(state['path'])
-    open_part()
-    state['zf'].write(db_copy, 'bot_data.db')
-    state['zf'].writestr('meta.json', json.dumps({'created': datetime.now().isoformat(), 'bot': 'file-host-v2',
-                                                  'users': len(user_files)}))
-    for uid_dir in sorted(os.listdir(UPLOAD_BOTS_DIR)):
-        full = os.path.join(UPLOAD_BOTS_DIR, uid_dir)
-        if not os.path.isdir(full): continue
-        if state['zf'].fp: state['zf'].fp.flush()
-        if os.path.getsize(state['path']) > BACKUP_PART_LIMIT:
-            state['zf'].close(); open_part()
-        for ap, rel in _iter_user_files(full):
-            state['zf'].write(ap, f"upload_bots/{uid_dir}/{rel}")
-    state['zf'].close()
-    return parts, tmp
+        conn = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
+        try:
+            for t in BACKUP_TABLES:
+                try:
+                    cur = conn.execute(f"SELECT * FROM {t}")
+                    data['tables'][t] = {'columns': [d[0] for d in cur.description],
+                                         'rows': [list(r) for r in cur.fetchall()]}
+                except sqlite3.Error as e:
+                    logger.error(f"backup: table {t} skipped: {e}")
+        finally:
+            conn.close()
+    tmp = tempfile.mkdtemp(prefix='backup_')
+    path = os.path.join(tmp, f"backup_{ts}.json")
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    return path, tmp
 
 def run_backup(reason='auto', chat_id=None):
     chat_id = chat_id or OWNER_ID
-    parts, tmp = create_backup_parts()
+    path, tmp = create_backup_file()
     try:
-        for i, p in enumerate(parts, 1):
-            size = os.path.getsize(p)
-            note = "" if size < 20 * 1024 * 1024 else "\n⚠️ Over 20 MB: Telegram bots cannot download this file back for restore."
-            with open(p, 'rb') as f:
-                bot.send_document(chat_id, f, timeout=180,
-                                  caption=f"💾 Backup ({reason}) — part {i}/{len(parts)} — {size / 1048576:.1f} MB\n"
-                                          f"🕒 {datetime.now():%Y-%m-%d %H:%M}\n🔐 Contains users' files and bot tokens — keep it private.{note}")
+        size = os.path.getsize(path)
+        with open(path, 'rb') as f:
+            bot.send_document(chat_id, f, timeout=180,
+                              caption=f"💾 Backup ({reason}) — {size / 1024:.1f} KB\n"
+                                      f"🕒 {datetime.now():%Y-%m-%d %H:%M}\n"
+                                      f"📦 Users, premium, plans, orders, settings.\n🔐 Keep it private.")
         set_setting('last_backup', datetime.now().isoformat())
-        return len(parts)
+        return 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1609,7 +1632,7 @@ def backup_scheduler():
     while True:
         try:
             last = get_setting('last_backup')
-            has_data = bool(user_files or user_subscriptions)      # a fresh empty server has nothing worth backing up
+            has_data = bool(active_users or user_files or user_subscriptions)      # a fresh empty server has nothing worth backing up
             if has_data and (not last or datetime.now() - datetime.fromisoformat(last) >= timedelta(hours=24)):
                 run_backup('automatic 24h')
         except Exception as e:
@@ -1617,87 +1640,64 @@ def backup_scheduler():
             _notify(OWNER_ID, f"⚠️ Automatic backup failed: {e}")
         time.sleep(1800)
 
-def _merge_db(backup_db):
-    notes = []
-    with DB_LOCK:
-        conn = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
-        try:
-            conn.execute("ATTACH DATABASE ? AS bk", (backup_db,))
-            for t in MERGE_TABLES:
-                try:
-                    live = [r[1] for r in conn.execute(f"PRAGMA main.table_info({t})")]
-                    old = [r[1] for r in conn.execute(f"PRAGMA bk.table_info({t})")]
-                    cols = ','.join(c for c in live if c in old)
-                    if not cols: continue
-                    verb = 'INSERT OR IGNORE' if t == 'orders' else 'INSERT OR REPLACE'   # never re-open a paid order
-                    n = conn.execute(f"{verb} INTO main.{t} ({cols}) SELECT {cols} FROM bk.{t}").rowcount
-                    notes.append(f"{t}:{n}")
-                except sqlite3.Error as e:
-                    notes.append(f"{t}: skipped ({e})")
-            conn.commit()
-            conn.execute("DETACH DATABASE bk")
-        finally:
-            conn.close()
-    return ', '.join(notes)
-
 def reload_memory():
     user_files.clear(); user_subscriptions.clear(); active_users.clear()
     admin_ids.clear(); admin_ids.update({ADMIN_ID, OWNER_ID})
     load_data(); load_settings(); load_banned()
 
-def restore_from_zip_bytes(data):
-    tmp = tempfile.mkdtemp(prefix='restore_')
+def restore_from_json_bytes(raw):
     try:
-        zpath = os.path.join(tmp, 'b.zip')
-        with open(zpath, 'wb') as f: f.write(data)
-        base = os.path.abspath(UPLOAD_BOTS_DIR); files_n = 0; has_db = False
-        with zipfile.ZipFile(zpath) as zf:
-            names = zf.namelist()
-            if 'meta.json' not in names: raise ValueError("this is not a backup made by this bot")
-            if sum(i.file_size for i in zf.infolist()) > 500 * 1024 * 1024: raise ValueError("backup is unreasonably large")
-            for n in names:
-                norm = os.path.normpath(n)
-                if n.startswith('/') or norm.startswith('..') or os.path.isabs(norm):
-                    raise ValueError(f"unsafe path in backup: {n}")
-                if not (n in ('bot_data.db', 'meta.json') or n.startswith('upload_bots/')):
-                    raise ValueError(f"unexpected entry in backup: {n}")
-            for info in zf.infolist():
-                n = info.filename
-                if info.is_dir(): continue
-                if n == 'bot_data.db':
-                    zf.extract(n, tmp); has_db = True
-                elif n.startswith('upload_bots/'):
-                    dest = os.path.abspath(os.path.join(UPLOAD_BOTS_DIR, n[len('upload_bots/'):]))
-                    if not dest.startswith(base + os.sep): raise ValueError(f"unsafe path in backup: {n}")
-                    os.makedirs(os.path.dirname(dest), exist_ok=True)
-                    with zf.open(info) as s_, open(dest, 'wb') as d_: shutil.copyfileobj(s_, d_)
-                    files_n += 1
-        db_note = _merge_db(os.path.join(tmp, 'bot_data.db')) if has_db else "no database in this part"
-        reload_memory()
-        threading.Thread(target=autostart_all, daemon=True).start()
-        return f"✅ Restored.\n📂 Files: {files_n}\n🗄️ Database: {db_note}\n♻️ Bots that were running will start again in a few seconds."
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        obj = json.loads(raw.decode('utf-8'))
+    except Exception:
+        raise ValueError("this is not a valid backup .json file")
+    if not isinstance(obj, dict) or obj.get('format') != BACKUP_FORMAT or not isinstance(obj.get('tables'), dict):
+        raise ValueError("this is not a backup made by this bot")
+    notes = []
+    with DB_LOCK:
+        conn = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
+        try:
+            for t in BACKUP_TABLES:
+                blk = obj['tables'].get(t)
+                if not blk: continue
+                try:
+                    live = [r[1] for r in conn.execute(f"PRAGMA table_info({t})")]
+                    bcols = blk.get('columns', [])
+                    cols = [c for c in bcols if c in live]
+                    if not cols: continue
+                    idx = [bcols.index(c) for c in cols]
+                    verb = 'INSERT OR IGNORE' if t == 'orders' else 'INSERT OR REPLACE'   # never re-open a paid order
+                    sql = f"{verb} INTO {t} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})"
+                    n = 0
+                    for row in blk.get('rows', []):
+                        conn.execute(sql, [row[i] for i in idx]); n += 1
+                    notes.append(f"{t}:{n}")
+                except sqlite3.Error as e:
+                    notes.append(f"{t}: skipped ({e})")
+            conn.commit()
+        finally:
+            conn.close()
+    reload_memory()
+    return "✅ Restored.\n🗄️ " + ', '.join(notes)
 
 def restore_armed(): return time.time() < restore_armed_until
 
 def handle_restore_upload(message):
     global restore_armed_until
     doc = message.document
-    if not (doc.file_name or '').lower().endswith('.zip'):
-        bot.reply_to(message, "⚠️ Send the backup .zip file."); return
+    if not (doc.file_name or '').lower().endswith('.json'):
+        bot.reply_to(message, "⚠️ Send the backup .json file."); return
     if doc.file_size > 20 * 1024 * 1024:
-        bot.reply_to(message, "⚠️ This file is over 20 MB — the bot cannot download it. Restore parts are kept under 20 MB."); return
+        bot.reply_to(message, "⚠️ This file is over 20 MB — the bot cannot download it."); return
     wait = bot.reply_to(message, "⏳ Restoring backup...")
     try:
-        data = bot.download_file(bot.get_file(doc.file_id).file_path)
-        result = restore_from_zip_bytes(data)
+        raw = bot.download_file(bot.get_file(doc.file_id).file_path)
+        result = restore_from_json_bytes(raw)
     except Exception as e:
         logger.error(f"restore failed: {e}", exc_info=True)
         result = f"❌ Restore failed: {e}"
     restore_armed_until = time.time() + 600
     mk = types.InlineKeyboardMarkup(); mk.add(CInlineButton('✅ Done', callback_data='restore_done'))
-    bot.edit_message_text(result + "\n\nSend the next part, or tap Done.", wait.chat.id, wait.message_id, reply_markup=mk)
+    bot.edit_message_text(result + "\n\nTap Done when finished.", wait.chat.id, wait.message_id, reply_markup=mk)
 
 def backup_now_callback(call):
     bot.answer_callback_query(call.id, "⏳ Creating backup...")
@@ -1713,7 +1713,7 @@ def restore_backup_callback(call):
     restore_armed_until = time.time() + 600
     bot.answer_callback_query(call.id)
     mk = types.InlineKeyboardMarkup(); mk.add(CInlineButton('✅ Done', callback_data='restore_done'))
-    bot.send_message(call.message.chat.id, "♻️ Restore mode is ON for 10 minutes.\nSend the backup .zip file now (all parts, one by one). Existing data is merged, nothing is wiped.", reply_markup=mk)
+    bot.send_message(call.message.chat.id, "♻️ Restore mode is ON for 10 minutes.\nSend the backup .json file now. Existing data is merged, nothing is wiped.", reply_markup=mk)
 
 def restore_done_callback(call):
     global restore_armed_until
